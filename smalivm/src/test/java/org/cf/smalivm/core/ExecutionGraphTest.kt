@@ -1,0 +1,265 @@
+package org.cf.smalivm.core
+
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
+import java.io.File
+
+/**
+ * Bug classes: (a) one graph describing two revisions at once; (b) queries that clone on read and so
+ * mutate the state they measure; (c) throwing paths mixed into a return consensus; (d) availableRegisters
+ * crashing on ordinary traversal. Oracle: consensus is the join over an address's executed nodes, and
+ * queries are pure and total.
+ */
+class ExecutionGraphTest {
+    private val classIndex = ClassIndex.open(File("src/test/resources/smali"))
+    private val vmServices = VmServices(classIndex)
+    private val int = VirtualType.of("I")
+
+    private fun graphOf(descriptor: String, limits: Limits = Limits()): ExecutionGraph =
+        vmServices.newSession(classIndex.requireMethodView("Lspine/spine;", descriptor), limits).run()
+
+    /**
+     * The value queries of a graph whose run COMPLETED. Fails loudly rather than returning null, so a test that
+     * unexpectedly turns Partial says so. Tests about a *Partial* run read [ExecutionGraph.explored] instead.
+     */
+    private fun ExecutionGraph.trustedOrFail(): TrustedGraphView =
+        requireNotNull(trusted()) { "expected a Complete run to be trusted, but completion was ${completion()}" }
+
+    @Test
+    fun reachedAddressesAreTheExecutedOnes() {
+        val g = graphOf("gotoSkip()I")
+        val skipped = g.methodView.addresses.first { it > 0 && g.methodView.opcodeAt(it) == com.android.tools.smali.dexlib2.Opcode.CONST_4 }
+        assertTrue(g.wasReached(0))
+        assertFalse(g.wasReached(skipped), "the jumped-over instruction was never executed")
+        assertArrayEquals(g.methodView.addresses, g.addresses(), "addresses() is the static address set")
+    }
+
+    @Test
+    fun consensusAtAnAddressIsThePostOpValue() {
+        val g = graphOf("returnFive()I")
+        assertEquals(
+            Value.Known(5, int), g.trustedOrFail().consensus(0, 0),
+            "consensus at an op's address is what it produced",
+        )
+    }
+
+    @Test
+    fun knownStringResolvesAnImmutableConstructedReceiverWithoutExposingItsHostObject() {
+        val view = classIndex.requireMethodView("Lknown_string;", "constructString()Ljava/lang/String;")
+        val graph = vmServices.newSession(view).run().trustedOrFail()
+        val opcodes = view.instructionAddresses.associateBy { view.opcodeAt(it) }
+        val newInstance = opcodes.getValue(com.android.tools.smali.dexlib2.Opcode.NEW_INSTANCE)
+        val returned = opcodes.getValue(com.android.tools.smali.dexlib2.Opcode.RETURN_OBJECT)
+
+        assertEquals(Agreement.Absent, graph.knownString(newInstance, 0), "an uninitialized String has no contents yet")
+        assertEquals(Agreement.Agreed("ok"), graph.knownString(returned, 0), "the bytes 0x6f 0x6b decode to \"ok\"")
+        assertEquals(
+            Agreement.Absent, graph.knownString(returned, view.registerCount),
+            "an out-of-range register names no string",
+        )
+    }
+
+    @Test
+    fun consensusIsTotalForUnreachedAddressesAndUnknownRegisters() {
+        // Queries never throw and yield Top when nothing is known.
+        val g = graphOf("returnFive()I").trustedOrFail()
+        assertEquals(Value.Top, g.consensus(999, 0), "an address that does not exist yields Top")
+        assertEquals(Value.Top, g.consensus(0, 0 + 1_000), "a register never assigned yields Top")
+    }
+
+    @Test
+    fun terminatingConsensusUsesReturnPathsOnly() {
+        val g = graphOf("moveChain()I")
+        assertEquals(Value.Known(9, int), g.trustedOrFail().terminatingConsensus(2))
+    }
+
+    @Test
+    fun terminatingConsensusIgnoresThrowingPaths() {
+        // Bug class (c): a throwing path contaminating a return consensus. A throw is a guest outcome,
+        // not an abort, so this run still COMPLETES and the trusted view is the right accessor.
+        val g = graphOf("throwUncaught(Ljava/lang/RuntimeException;)V")
+        assertEquals(
+            Value.Top, g.trustedOrFail().terminatingConsensus(0),
+            "no return path means no return consensus",
+        )
+    }
+
+    @Test
+    fun parentAndChildAddressesFollowControlFlow() {
+        val g = graphOf("nopThenConst()I")
+        val addresses = g.methodView.addresses
+        assertArrayEquals(intArrayOf(), g.explored.parentAddresses(addresses[0]))
+        assertArrayEquals(intArrayOf(addresses[0]), g.explored.parentAddresses(addresses[1]))
+        assertArrayEquals(intArrayOf(addresses[1]), g.explored.children(addresses[0]))
+    }
+
+    @Test
+    fun livenessComesFromTheOps() {
+        val g = graphOf("moveChain()I")
+        val moveAddress = g.methodView.addresses.first { g.methodView.opcodeAt(it) == com.android.tools.smali.dexlib2.Opcode.MOVE }
+        assertEquals(setOf(0), g.registersRead(moveAddress))
+        assertEquals(setOf(1), g.registersAssigned(moveAddress))
+        assertTrue(g.wasRegisterRead(moveAddress, 0))
+        assertFalse(g.wasRegisterRead(moveAddress, 2))
+        assertTrue(g.wasRegisterAssigned(moveAddress, 1))
+    }
+
+    @Test
+    fun availableRegistersNeverThrowsAndExcludesUsedOnes() {
+        // Bug class (d): a crash on non-leaf traversal; every address must answer.
+        val g = graphOf("moveChain()I")
+        for (address in g.addresses()) g.availableRegisters(address)
+        val available = g.availableRegisters(g.addresses().first()).toSet()
+        assertFalse(available.contains(0), "v0 is written by the const")
+        assertFalse(available.contains(2), "v2 is written by the second move")
+    }
+
+    @Test
+    fun sideEffectsAreNoneForSpineOpsAndStrongWhenAborted() {
+        val clean = graphOf("returnFive()I")
+        assertEquals(SideEffectLevel.NONE, clean.trustedOrFail().methodSideEffectLevel())
+        // An unimplemented opcode makes the run Partial, so the aggregation is read through `explored`.
+        val aborted = graphOf("unsupportedWideFilledArray()I")
+        assertEquals(SideEffectLevel.STRONG, aborted.explored.methodSideEffectLevel(),
+            "an unimplemented opcode could have done anything; assume the worst")
+    }
+
+    /**
+     * A wide result occupies two registers, so its high half is not free scratch: a consumer taking it
+     * corrupts the pair. `returnWide()J` has `.registers 2` and one `const-wide v0`, so v1 is the high half
+     * of the pair the next instruction returns.
+     */
+    @Test
+    fun theHighHalfOfAWideResultIsNotOfferedAsAFreeRegister() {
+        val g = graphOf("returnWide()J")
+        assertFalse(1 in g.availableRegisters(0).toSet(), "v1 is the high half of the wide value in v0")
+    }
+
+    @Test
+    fun nodePileAndOpAreExposedForConsumers() {
+        val g = graphOf("returnFive()I")
+        assertEquals(1, g.nodePile(0).size)
+        assertEquals(emptyList<ExecutionNode>(), g.nodePile(999))
+        assertEquals(0, g.getOp(0).address)
+    }
+
+    @Test
+    fun queriesDoNotMutateTheGraph() {
+        // Bug class (b): clone-on-read queries perturbing the state they measure.
+        val g = graphOf("moveChain()I")
+        val trusted = g.trustedOrFail()
+        val before = g.addresses().map { trusted.consensus(it, 0) }
+        repeat(3) {
+            g.addresses().forEach { a ->
+                trusted.consensus(a, 0); trusted.registerValues(a, 0); g.availableRegisters(a)
+            }
+        }
+        assertEquals(before, g.addresses().map { trusted.consensus(it, 0) })
+    }
+
+    // step() dequeues a node before it knows whether a bound will stop its op from running. Every
+    // dequeued node is piled, so a limit-aborted node is attributable to its address; wasReached
+    // still counts executed nodes only.
+
+    @Test
+    fun addressLimitAbortedNodeIsVisibleInItsPile() {
+        // spinForever()V with maxAddressVisits = 1: the second visit to address 0 (the goto's revisit)
+        // is piled and carries the Aborted(ADDRESS_LIMIT) outcome.
+        val g = graphOf("spinForever()V", Limits(maxAddressVisits = 1, maxSteps = 100))
+        assertEquals(CompletionStatus.Partial(setOf(AbortReason.ADDRESS_LIMIT)), g.completion())
+        assertFalse(g.completion().canTrustConsensus, "a Partial run must never look complete")
+
+        val pile0 = g.nodePile(0)
+        assertEquals(2, pile0.size, "the executed first visit AND the limit-aborted revisit both belong to address 0's pile")
+        assertEquals(
+            1, pile0.count { it.outcome == Outcome.Aborted(AbortReason.ADDRESS_LIMIT) },
+            "the abort must be attributable to the node/address it happened at, not just floating free in graph.outcomes",
+        )
+        assertTrue(g.wasReached(0), "the first visit genuinely executed, so the address IS reached")
+    }
+
+    @Test
+    fun wasReachedExcludesAnAddressWhoseOnlyNodeNeverExecuted() {
+        // nodePile is unfiltered, but wasReached must ignore a node that was dequeued and piled yet
+        // never ran. maxSteps = 1 runs address 0's const; address 1's nop is stopped before its op runs.
+        val g = graphOf("nopThenConst()I", Limits(maxSteps = 1))
+        assertEquals(CompletionStatus.Partial(setOf(AbortReason.METHOD_LIMIT)), g.completion())
+        assertTrue(g.wasReached(0), "address 0's const genuinely ran")
+        assertEquals(1, g.nodePile(1).size, "the scheduler DID dequeue and pile a node for address 1...")
+        assertFalse(g.wasReached(1), "...but that node was stopped by the limit before its op ran, so it never reached")
+        // wasAttempted is getOp's precondition: true here although wasReached is false.
+        assertTrue(g.wasAttempted(1), "a node WAS dequeued and piled at address 1, even though it never reached")
+        assertFalse(g.wasAttempted(999), "an address with no node at all was never attempted either")
+    }
+
+    @Test
+    fun limitAbortedRevisitNeverContaminatesConsensus() {
+        // loopRevisitChangesRegister()V reassigns v1 each iteration, so the limit-aborted revisit's
+        // never-executed frame disagrees with the executed visit's v1. Folding that stale frame in would
+        // collapse a sound single-writer value to Unknown. The run is Partial, so this reads `explored`;
+        // TrustedGraphViewTest uses the same fixture to show `trusted()` refuses it.
+        val g = graphOf("loopRevisitChangesRegister()V", Limits(maxAddressVisits = 1, maxSteps = 100))
+        val moveAddress = g.methodView.addresses.first { g.methodView.opcodeAt(it) == com.android.tools.smali.dexlib2.Opcode.MOVE }
+        assertEquals(CompletionStatus.Partial(setOf(AbortReason.ADDRESS_LIMIT)), g.completion())
+        assertEquals(2, g.nodePile(moveAddress).size, "both the executed visit and the limit-aborted revisit are piled")
+
+        assertEquals(
+            Value.Known(1, int), g.explored.consensus(moveAddress, 1),
+            "only the executed visit may vote; an unfiltered pile would see v1 disagree (1 vs 2) and collapse to Unknown",
+        )
+        assertEquals(
+            setOf(Value.Known(1, int)), g.explored.registerValues(moveAddress, 1),
+            "registerValues must also exclude the never-executed revisit's stale frame",
+        )
+    }
+
+    @Test
+    fun addressesReturnsAFreshArrayEachCall() {
+        // Bug class: addresses() returning methodView.addresses itself, so a consumer mutating it
+        // corrupts every query and snapshot of the run.
+        val g = graphOf("moveChain()I")
+        val first = g.addresses()
+        val originalFirstElement = first[0]
+        first[0] = 12345
+        assertEquals(originalFirstElement, g.addresses()[0], "mutating a returned array must not affect a later call")
+        assertEquals(originalFirstElement, g.methodView.addresses[0], "...or the MethodView every query reads through")
+        assertNotSame(first, g.addresses(), "two calls must not hand out the same array instance")
+    }
+
+    @Test
+    fun getOpFailureMessageNamesAttemptedNotReached() {
+        // getOp's precondition is "attempted" (a node was piled), not "reached" (a node executed); the
+        // message must name the real one.
+        val g = graphOf("returnFive()I")
+        val failure = assertThrows(IllegalArgumentException::class.java) { g.getOp(999) }
+        assertTrue(failure.message!!.contains("attempted"), "message must name the real precondition: ${failure.message}")
+        assertFalse(g.wasAttempted(999))
+    }
+
+    @Test
+    fun consensusOverMultipleAddressesUnionsNodesThenJoins() {
+        // Multi-address consensus unions the addresses' executed nodes, then joins. Cases: two addresses
+        // that agree, an empty array, and two addresses on loopRevisitChangesRegister()V that disagree.
+        val agree = graphOf("moveChain()I")
+        val agreeAddrs = agree.addresses() // [const v0,0x9 ; move v1,v0 ; move v2,v1 ; return v2]
+        // v0 is assigned once and never reassigned, so it holds 9 at both the const's own address
+        // and the first move's address (which touches v1, not v0) -- both genuinely contribute.
+        assertEquals(
+            Value.Known(9, int), agree.trustedOrFail().consensus(intArrayOf(agreeAddrs[0], agreeAddrs[1]), 0),
+            "two addresses whose register agrees must still report the shared Known value",
+        )
+        assertEquals(
+            Value.Top, agree.trustedOrFail().consensus(intArrayOf(), 0),
+            "no addresses means no contributing node -- Top, never a crash (the mutation this guards against: .first() on empty)",
+        )
+
+        // The disagreement fixture needs a tight address budget, so the run is Partial and reads `explored`.
+        val disagree = graphOf("loopRevisitChangesRegister()V", Limits(maxAddressVisits = 1, maxSteps = 100))
+        val disagreeAddrs = disagree.addresses() // [const v1,0x1 ; move v0,v1 ; const v1,0x2 ; goto]
+        assertEquals(
+            Value.Unknown(int),
+            disagree.explored.consensus(intArrayOf(disagreeAddrs[0], disagreeAddrs[2]), 1),
+            "two addresses whose register genuinely disagrees must join to Unknown, not silently pick one side",
+        )
+    }
+}

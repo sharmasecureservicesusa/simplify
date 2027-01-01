@@ -1,135 +1,71 @@
 package org.cf.sdbg.command
 
-import org.cf.sdbg.writeTo2
-import org.cf.smalivm.context.ExecutionGraph
-import org.cf.util.ClassNameUtils
-import org.cf.util.ClassNameUtils.ReferenceType
-import org.jf.baksmali.Adaptors.ClassDefinition
-import org.jf.baksmali.Adaptors.MethodDefinition
-import org.jf.baksmali.BaksmaliOptions
-import org.jf.util.IndentingWriter
+import org.cf.sdbg.SmaliReference
+import org.cf.smalivm.core.MethodSignature
 import picocli.CommandLine
-import picocli.CommandLine.ParentCommand
-import java.lang.Integer.min
-
-sealed class ListTarget
-data class ListTargetClass(val classDescriptor: String) : ListTarget()
-data class ListTargetMethod(val methodSignature: String) : ListTarget()
-data class ListTargetRange(val start: Int = -1, val stop: Int? = null) : ListTarget()
-object ListTargetInvalid : ListTarget()
 
 @CommandLine.Command(name = "list", aliases = ["l"], mixinStandardHelpOptions = true,
         description = ["List source code"])
-class ListCommand : DebuggerCommand() {
-    @ParentCommand
-    lateinit var parent: CliCommands
+internal class ListCommand : DebuggerCommand() {
     @CommandLine.Parameters(index = "0", arity = "0..1", paramLabel = "TARGET",
             description = ["- | index-number | start#,end# | class | method | class->method"])
     var target: String? = null
 
+    private sealed interface Target {
+        data class Class(val descriptor: String) : Target
+        data class Method(val signature: MethodSignature) : Target
+        /** An inclusive instruction range in the current method, not yet checked against its bounds. */
+        data class Range(val start: Long, val stop: Long) : Target
+        data class Invalid(val reason: String) : Target
+    }
 
-    private fun parseTarget(target: String?): ListTarget {
-        if (target == null) {
-            return ListTargetMethod(debugger.currentMethodSignature)
+    private fun parseTarget(target: String?): Target {
+        if (target == null) return Target.Method(currentView.signature)
+        if (target == "-") {
+            val index = debugger.currentInstructionIndex?.toLong() ?: return Target.Invalid("no current instruction")
+            return Target.Range(index, index)
         }
-        val guessedType = ClassNameUtils.guessReferenceType(target)
-        return when {
-            target == "-" -> ListTargetRange(start = debugger.currentIndex)
-            guessedType == ReferenceType.INTERNAL_CLASS_DESCRIPTOR -> ListTargetClass(target)
-            guessedType == ReferenceType.INTERNAL_METHOD_SIGNATURE -> ListTargetMethod(target)
-            guessedType == ReferenceType.INTERNAL_METHOD_DESCRIPTOR -> {
-                val className = debugger.executionGraph.method.className
-                ListTargetMethod("$className->$target")
-            }
-            target.contains(",") -> {
-                val parts = target.split(',', limit = 2)
-                val start = parts[0].toIntOrNull() ?: return ListTargetInvalid
-                val stop = parts[1].toIntOrNull() ?: return ListTargetInvalid
-                ListTargetRange(start, stop)
-            }
-            target.toIntOrNull() != null -> ListTargetRange(start = target.toInt())
-            else -> ListTargetInvalid
+        RANGE.matchEntire(target)?.let { match ->
+            val start = match.groupValues[1].toLongOrNull() ?: return Target.Invalid(RANGE_OUT_OF_BOUNDS)
+            val stop = match.groupValues[2].ifEmpty { match.groupValues[1] }.toLongOrNull()
+                ?: return Target.Invalid(RANGE_OUT_OF_BOUNDS)
+            return Target.Range(start, stop)
         }
-    }
-
-    private fun printMethod(graph: ExecutionGraph, start: Int, stop: Int) {
-        val smaliLines = graph.toSmali(true).split('\n')
-        val realStop = if (start == stop) stop + 1 else min(stop, smaliLines.size)
-        val method = graph.method
-
-        val classDef = graph.method.definingClass.classDef
-        val options = BaksmaliOptions()
-        options.sequentialLabels = true
-        options.codeOffsets = true
-        options.localsDirective = true
-        val classDefinition = ClassDefinition(options, classDef);
-        val methodDefinition = MethodDefinition(classDefinition, method.methodDefinition, method.methodDefinition.implementation!!)
-        val writer = IndentingWriter(parent.out)
-        methodDefinition.writeTo2(writer, debugger, start, realStop)
-    }
-
-    private fun printClass(classDescriptor: String) {
-        val options = BaksmaliOptions()
-        options.sequentialLabels = true
-        options.codeOffsets = true
-        options.localsDirective = true
-        val classDef = debugger.classManager.getVirtualClass(classDescriptor).classDef
-        val classDefinition = ClassDefinition(options, classDef)
-        val writer = IndentingWriter(parent.out)
-        classDefinition.writeTo2(writer, debugger)
-    }
-
-    private fun printInvalid(message: String) {
-        parent.out.println("invalid target; $message")
-    }
-
-    private fun printTarget(target: String?) {
-        when (val parsedTarget = parseTarget(target)) {
-            is ListTargetClass -> {
-                val virtualType = debugger.classManager.getVirtualClass(parsedTarget.classDescriptor)
-                if (virtualType == null) {
-                    printInvalid("class descriptor not found")
-                    return
-                }
-                printClass(parsedTarget.classDescriptor)
-            }
-            is ListTargetMethod -> {
-                val virtualMethod = debugger.classManager.getMethod(parsedTarget.methodSignature)
-                if (virtualMethod == null) {
-                    printInvalid("method signature not found")
-                    return
-                }
-                val graph = debugger.virtualMachine.spawnInstructionGraph(virtualMethod)
-                printMethod(graph, 0, Int.MAX_VALUE)
-            }
-            is ListTargetRange -> {
-                val start = parsedTarget.start
-                val stop = parsedTarget.stop
-                if (stop != null) {
-                    if (start > stop) {
-                        printInvalid("start# > end#")
-                        return
-                    } else if (start < 0) {
-                        printInvalid("start# < 0")
-                        return
-                    }
-                    printMethod(debugger.executionGraph, parsedTarget.start, parsedTarget.stop)
-                } else {
-                    if (start < 0) {
-                        printInvalid("line-number < 0")
-                        return
-                    }
-                    printMethod(debugger.executionGraph, parsedTarget.start, parsedTarget.start)
-                }
-            }
-            is ListTargetInvalid -> {
-                printInvalid("unable to parse")
-                return
-            }
+        return when (val reference = SmaliReference.parse(target, currentView.definingClass)) {
+            is SmaliReference.Type -> Target.Class(reference.type.descriptor)
+            is SmaliReference.Method -> Target.Method(reference.signature)
+            is SmaliReference.Field -> Target.Invalid("expected a class or method, got field ${reference.signature}")
+            is SmaliReference.Malformed -> Target.Invalid(reference.reason)
         }
     }
 
     override fun run() {
-        printTarget(target)
+        val listing = debugSession.listing
+        when (val parsed = parseTarget(target)) {
+            is Target.Class -> {
+                if (!listing.hasClass(parsed.descriptor)) {
+                    printInvalid("class descriptor not found")
+                    return
+                }
+                listing.writeClass(out, parsed.descriptor, debugger)
+            }
+            is Target.Method -> {
+                if (!listing.writeMethod(out, parsed.signature, debugger)) printInvalid("method signature not found")
+            }
+            is Target.Range -> {
+                if (parsed.start > parsed.stop || parsed.stop >= currentView.instructionCount) {
+                    printInvalid(RANGE_OUT_OF_BOUNDS)
+                    return
+                }
+                listing.writeMethod(out, currentView.signature, debugger, parsed.start.toInt(), parsed.stop.toInt())
+            }
+            is Target.Invalid -> printInvalid(parsed.reason)
+        }
+    }
+
+    private companion object {
+        const val RANGE_OUT_OF_BOUNDS = "instruction range out of bounds"
+        /** `index` or `start,stop`; both bounds are inclusive. */
+        val RANGE = Regex("(\\d+)(?:,(\\d+))?")
     }
 }

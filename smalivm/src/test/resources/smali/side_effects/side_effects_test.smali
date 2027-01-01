@@ -2,6 +2,7 @@
 .super Ljava/lang/Object;
 
 .field public instanceString:Ljava/lang/String;
+.field public static staticString:Ljava/lang/String;
 
 .method public static emptyMethod()V
   .locals 0
@@ -10,7 +11,7 @@
 .end method
 
 .method public static constOps()V
-  .locals 1
+  .locals 2
 
   const/4 v0, -0x3
   const/16 v0, 0x4242
@@ -41,8 +42,6 @@
 
   invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
   return-void
-  #move-result-object v1
-  #return-object v1
 .end method
 
 .method public static invokeMethodWithNoSideEffects()V
@@ -52,10 +51,10 @@
   return-void
 .end method
 
-.method public static newInstanceNonLocalWhitelistedClass()V
+.method public static newInstanceFrameworkClassWithoutInitializer()V
   .locals 1
 
-  new-instance v0, Ljava/lang/StringBuilder;
+  new-instance v0, Ljava/lang/Object;
 
   return-void
 .end method
@@ -108,10 +107,31 @@
   return-void
 .end method
 
-.method public modifyInstanceMember()V
+# An `iput` into a freshly allocated, tracked object: a WEAK side effect. An unidentified target
+# would be STRONG.
+.method public static modifyInstanceMember()V
   .locals 2
 
-  sput p0, Lside_effects_test;->instanceString:Ljava/lang/String;
+  new-instance v0, Lside_effects_test;
+  const-string v1, "persisted"
+  iput-object v1, v0, Lside_effects_test;->instanceString:Ljava/lang/String;
+
+  return-void
+.end method
+
+.method public static modifyStaticMember()V
+  .locals 1
+
+  const-string v0, "persisted"
+  sput-object v0, Lside_effects_test;->staticString:Ljava/lang/String;
+
+  return-void
+.end method
+
+.method public static newInstanceFrameworkClassWithInitializer()V
+  .locals 1
+
+  new-instance v0, Ljava/util/Random;
 
   return-void
 .end method

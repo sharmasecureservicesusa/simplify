@@ -1,12 +1,12 @@
 package org.cf.sdbg.command
 
-import org.cf.sdbg.Main
-import org.jline.reader.LineReader
-import org.jline.reader.impl.LineReaderImpl
+import org.cf.sdbg.DebugSession
+import org.cf.sdbg.ManifestVersion
+import org.jline.terminal.Terminal
 import picocli.CommandLine
 import java.io.PrintWriter
 
-@CommandLine.Command(name = "", version = [Main.version], footer = ["", "Press Ctl-D to exit."],
+@CommandLine.Command(name = "", versionProvider = ManifestVersion::class, footer = ["", "Press Ctrl-D to exit."],
         description = [
             "Smali DeBuGger (SDBG) Hit @|magenta <TAB>|@ to see available commands.",
             "Type `@|bold,yellow keymap ^[s tailtip-toggle|@`, then hit @|magenta ALT-S|@ to toggle tailtips.",
@@ -24,14 +24,8 @@ import java.io.PrintWriter
             BreakCommand::class,
             ContinueCommand::class
         ])
-class CliCommands : Runnable {
-    lateinit var reader: LineReaderImpl
-    lateinit var out: PrintWriter
-    fun setReader(reader: LineReader) {
-        this.reader = reader as LineReaderImpl
-        out = reader.terminal.writer()
-
-    }
+internal class CliCommands(val debugSession: DebugSession, val terminal: Terminal) : Runnable {
+    val out: PrintWriter = terminal.writer()
 
     override fun run() {
         out.println(CommandLine(this).usageMessage)

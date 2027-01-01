@@ -1,77 +1,56 @@
 package org.cf.sdbg.command
 
-import org.cf.smalivm.type.VirtualField
-import org.cf.util.ClassNameUtils
+import org.cf.sdbg.SmaliReference
+import org.cf.smalivm.core.StaticFieldLookup
 import picocli.CommandLine
-import picocli.CommandLine.ParentCommand
-
-sealed class PrintTarget
-data class PrintTargetField(val virtualField: VirtualField) : PrintTarget()
-data class PrintTargetRegister(val name: String, val register: Int) : PrintTarget()
-object PrintTargetInvalid : PrintTarget()
 
 @CommandLine.Command(name = "print", aliases = ["p"], mixinStandardHelpOptions = true,
-        description = ["Print value stored in variable or field"])
-class PrintCommand : DebuggerCommand() {
-    @ParentCommand
-    lateinit var parent: CliCommands
+        description = ["Print value stored in variable or static field"])
+internal class PrintCommand : DebuggerCommand() {
     @CommandLine.Parameters(index = "0", arity = "0..1", paramLabel = "TARGET",
-            description = ["register | parameter | field"])
+            description = ["register | parameter | class->field:type"])
     var target: String? = null
 
-    private val registerRegex = "[vpr]\\d+".toRegex()
-
-    private fun parseTarget(target: String?): PrintTarget {
-        if (target == null) {
-            return PrintTargetInvalid
-        }
-        val guessedType = ClassNameUtils.guessReferenceType(target);
-        return when {
-            guessedType == ClassNameUtils.ReferenceType.INTERNAL_CLASS_DESCRIPTOR -> {
-                val parts = target.split("->".toRegex(), 2)
-                val classDescriptor = parts[0]
-                val fieldName = parts[1]
-                val virtualClass = debugger.classManager.getVirtualClass(classDescriptor) ?: return PrintTargetInvalid
-                val virtualField = virtualClass.getField(fieldName) ?: return PrintTargetInvalid
-                PrintTargetField(virtualField)
-            }
-            target.toLowerCase() matches registerRegex -> {
-                return when {
-                    target.startsWith('p') -> {
-                        val parameterStart = debugger.currentNode.context.methodState.parameterStart
-                        val value = target.substring(1).toInt()
-                        PrintTargetRegister("p${value}(r${value + parameterStart})", value + parameterStart)
-                    }
-                    else -> {
-                        val value = target.substring(1).toInt()
-                        PrintTargetRegister("v${value}", value)
-                    }
-                }
-            }
-            else -> PrintTargetInvalid
-        }
-    }
-
-    private fun printInvalid(message: String) {
-        parent.out.println("invalid target; $message")
-    }
-
     override fun run() {
-        when (val parsedTarget = parseTarget(target)) {
-            is PrintTargetField -> {
-                val accessor = debugger.virtualMachine.staticFieldAccessor
-                val fieldItem = accessor.getField(debugger.currentNode.context, parsedTarget.virtualField)
-                parent.out.println("${parsedTarget.virtualField}: $fieldItem")
-            }
-            is PrintTargetRegister -> {
-                val methodState = debugger.currentNode.context.methodState
-                val item = methodState.peekRegister(parsedTarget.register);
-                parent.out.println("${parsedTarget.name}: $item")
-            }
-            is PrintTargetInvalid -> {
-                printInvalid("unable to parse")
+        val state = debugger.currentState
+        if (state == null) {
+            out.println("no current frame; execution finished")
+            return
+        }
+        val value = target
+        if (value == null) {
+            printInvalid(EXPECTED)
+            return
+        }
+        val registerTarget = value.lowercase()
+        if (REGISTER.matches(registerTarget)) {
+            val number = registerTarget.substring(1).toLongOrNull()
+            val parameter = registerTarget.startsWith('p')
+            val register = number?.plus(if (parameter) currentView.firstParameterRegister else 0)
+            if (register == null || register !in 0 until state.registerCount) {
+                printInvalid("register out of range")
                 return
             }
+            val name = if (parameter) "p$number(r$register)" else "v$register"
+            out.println("$name: ${state.readRegister(register.toInt())}")
+            return
         }
+        when (val reference = SmaliReference.parse(value, currentClass = null)) {
+            is SmaliReference.Field -> {
+                val resolved = debugSession.services.classIndex.resolveStaticField(reference.signature)
+                if (resolved is StaticFieldLookup.Resolved) {
+                    out.println("${resolved.descriptor}: ${state.getStaticField(resolved.definingClass, resolved.descriptor)}")
+                } else {
+                    printInvalid("static field not found")
+                }
+            }
+            is SmaliReference.Malformed -> printInvalid(reference.reason)
+            is SmaliReference.Type, is SmaliReference.Method -> printInvalid(EXPECTED)
+        }
+    }
+
+    private companion object {
+        const val EXPECTED = "expected a register, parameter, or Lpkg/Name;->field:type"
+        val REGISTER = Regex("[vpr]\\d+")
     }
 }

@@ -1,0 +1,99 @@
+package org.cf.smalivm.core
+
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Test
+
+class BackendSideEffectsTest {
+    private val classIndex = CoreTester.classIndex
+
+    @Test
+    fun authorizedCallThatChangesNothingHasNoEffect() {
+        // The fixture reads an immutable String, so the host graph is unchanged.
+        val target = method(HOST, "pureLength", "(Ljava/lang/String;)I")
+        val run = execute(
+            "pureLength(Ljava/lang/String;)I",
+            ReflectionPolicy(exactSafeMethods = setOf(target)),
+            mapOf(1 to Value.Known("four", VirtualType.of("Ljava/lang/String;"))),
+        )
+
+        assertEquals(Value.Known(4, INT), run.graph.returnedValue())
+        assertEquals(SideEffectLevel.NONE, run.graph.explored.methodSideEffectLevel())
+    }
+
+    @Test
+    fun authorizedCallThatMutatesAnArgumentIsWeakAndImportsTheMutation() {
+        // A NONE call that mutated its argument could be deleted when its result is unused, losing the mutation.
+        val target = method(HOST, "mutate", "(Ljava/lang/StringBuilder;)V")
+        val run = execute(
+            "observedMutation(Ljava/lang/StringBuilder;)Ljava/lang/StringBuilder;",
+            ReflectionPolicy(exactSafeMethods = setOf(target)),
+            mapOf(1 to Value.Known(StringBuilder("weak"), BUILDER)),
+        )
+        val ref = (run.seeded.getValue(1) as Value.Known).raw
+        val trusted = run.graph.trusted()!!
+
+        assertEquals(ref, (run.graph.returnedValue() as Value.Known).raw)
+        assertEquals(ref, (trusted.terminatingConsensus(0) as Value.Known).raw)
+        assertEquals(ref, (trusted.terminatingConsensus(1) as Value.Known).raw)
+        assertEquals("weak-mutated", run.returnedHostObject().toString())
+        assertEquals(SideEffectLevel.WEAK, run.graph.explored.methodSideEffectLevel())
+    }
+
+    @Test
+    fun mutationBeforeTargetThrowIsImportedAndWeak() {
+        // The mutation is imported before the throw is routed to the guest.
+        val target = method(HOST, "mutateThenThrow", "(Ljava/lang/StringBuilder;)V")
+        val run = execute(
+            "mutationBeforeTargetThrow(Ljava/lang/StringBuilder;)Ljava/lang/String;",
+            ReflectionPolicy(exactSafeMethods = setOf(target)),
+            mapOf(1 to Value.Known(StringBuilder("kept"), BUILDER)),
+        )
+
+        assertEquals("kept-before-throw", run.hostObjectInRegister(1).toString())
+        assertEquals(SideEffectLevel.WEAK, run.graph.explored.methodSideEffectLevel())
+    }
+
+    private fun execute(
+        descriptor: String,
+        policy: ReflectionPolicy,
+        initial: Map<Int, Value>,
+    ): FixtureRun {
+        val view = classIndex.requireMethodView(FIXTURE, descriptor)
+        val vm = VmServices(classIndex, policy)
+        val frame = Frame.entryFrame(view)
+        val entries = initial.entries.toList()
+        val admitted = frame.heap.admitHostSeeds(entries.map { HostSeed(it.value) })
+        val seeded = entries.zip(admitted).associate { (entry, value) -> entry.key to value }
+        seeded.forEach(frame::assign)
+        val session = vm.newSession(view, entryFrame = frame)
+        val graph = session.run()
+        assertEquals(CompletionStatus.Complete, graph.completion(), descriptor)
+        return FixtureRun(graph, seeded)
+    }
+
+    private fun ExecutionGraph.returnedValue(): Value? = (outcomes.single() as Outcome.Returned).value
+
+    private fun FixtureRun.returnedHostObject(): Any {
+        val returned = graph.returnedValue() as Value.Known
+        return requireNotNull(CoreTester.terminatingHostObject(graph, returned.raw as HeapRef))
+    }
+
+    private fun FixtureRun.hostObjectInRegister(register: Int): Any {
+        val value = graph.trusted()!!.terminatingConsensus(register) as Value.Known
+        return requireNotNull(CoreTester.terminatingHostObject(graph, value.raw as HeapRef))
+    }
+
+    private data class FixtureRun(
+        val graph: ExecutionGraph,
+        val seeded: Map<Int, Value>,
+    )
+
+    private fun method(owner: VirtualType, name: String, proto: String) = MethodSignature(owner, name, proto)
+
+    private companion object {
+        const val FIXTURE = "Lbackend_side_effect_test;"
+        val INT = VirtualType.of("I")
+        val BUILDER = VirtualType.of("Ljava/lang/StringBuilder;")
+        val HOST = VirtualType.of("Lorg/cf/smalivm/core/BackendHostFixture;")
+    }
+}

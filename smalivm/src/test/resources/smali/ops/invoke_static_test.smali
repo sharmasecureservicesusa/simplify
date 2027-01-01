@@ -14,9 +14,10 @@
 .end method
 
 .method public static invokeReturnInt()V
-  .locals 0
+  .locals 1
 
   invoke-static {}, Linvoke_static_test;->returnInt()I
+  move-result v0
 
   return-void
 .end method
@@ -25,6 +26,7 @@
   .locals 1
 
   invoke-static {v0}, Linvoke_static_test;->returnParameter(I)I
+  move-result v0
 
   return-void
 .end method
@@ -96,19 +98,14 @@
 .end method
 
 .method public invokeArrayCopy()V
-  .locals 5
+  .locals 7
 
+  move-object v5, v0
+  move-object v6, v2
   invoke-static {v0, v1, v2, v3, v4}, Ljava/lang/System;->arraycopy(Ljava/lang/Object;ILjava/lang/Object;II)V
 
   return-void
 .end method
-
-# Need proper error handling, and to test private and instance from static
-#.method public static TestPrivateMethodInaccessible()V
-#.end method
-
-#.method public static TestUnknownMethodMutableAndImmutableParametersMutateOnlyMutableAndReturnUnknownValue()V
-#.end method
 
 .method public static initializeClassIfArgumentIsZero(I)V
   .locals 1
@@ -119,6 +116,36 @@
   move-result v0
 
   :was_zero
+  return-void
+.end method
+
+.method public static invokeMutateStaticClassFieldTracked()V
+  .locals 4
+  const/4 v0, 0x3
+  new-array v1, v0, [I
+  const/4 v2, 0x0
+  aput v0, v1, v2
+  const/4 v2, 0x1
+  aput v0, v1, v2
+  const/4 v2, 0x2
+  aput v0, v1, v2
+  sput-object v1, Linvoke_static_test;->mutable:[I
+  invoke-static {}, Linvoke_static_test;->mutateStaticClassField()V
+  return-void
+.end method
+
+.method public static invokeMutateStaticClassFieldTrackedNonDeterministically(I)V
+  .locals 4
+  const/4 v0, 0x3
+  new-array v1, v0, [I
+  const/4 v2, 0x0
+  aput v0, v1, v2
+  const/4 v2, 0x1
+  aput v0, v1, v2
+  const/4 v2, 0x2
+  aput v0, v1, v2
+  sput-object v1, Linvoke_static_test;->mutable:[I
+  invoke-static {p0}, Linvoke_static_test;->mutateStaticClassField(I)V
   return-void
 .end method
 
@@ -134,9 +161,10 @@
 .end method
 
 .method public static invokeReturnUninitializedField()V
-  .locals 0
+  .locals 1
 
   invoke-static {}, Linvoke_static_test;->returnUninitializedField()Ljava/lang/String;
+  move-result-object v0
 
   return-void
 .end method
@@ -145,6 +173,7 @@
   .locals 1
 
   invoke-static {}, Lclass_with_static_init;->getStaticFieldFromInvokeStaticTestClass()Ljava/lang/String;
+  move-result-object v0
 
   return-void
 .end method
@@ -154,13 +183,6 @@
 
   sget-object v0, Linvoke_static_test;->mutable:[I
 
-  # Assuming Random will never be white-listed!
-  # This exposes a bug. Collapse multiverse within a collapse multiverse loses track of mappings between object references
-  # if you sget mutable and then modify it, mutable doesn't get updated after a collapse
-  #new-instance v1, Ljava/util/Random;
-  #invoke-direct {v1}, Ljava/util/Random;-><init>()V
-  #invoke-virtual {v1}, Ljava/util/Random;->nextInt()I
-  #move-result v1
   move v1, p0
   if-eqz v1, :was_zero
 
@@ -175,7 +197,7 @@
 .end method
 
 .method public static invokeMethodWhichThrowsNullPointerException()V
-  .locals 0
+  .locals 1
 
   :try_start_1
   invoke-static {}, Linvoke_static_test;->throwNullPointerException()V
@@ -248,11 +270,10 @@
 .method private static mutateStringBuilderAndReuseParameterRegister(Ljava/lang/StringBuilder;)V
   .locals 1
 
-  const-string v0, " mutated"
+  const-string v0, ", death as light as a feather"
   invoke-virtual {p0, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
-  # Reusing the parameter register ensures we're not just looking at end-state register values but
-  # are somehow keeping track of changes in the parameters.
+  # Overwriting the parameter register shows the caller tracks the mutated object, not the callee's register.
   const/4 p0, 0x1
 
   return-void
@@ -261,7 +282,7 @@
 .method private static mutateStringBuilderAsThirdParameterAndFirstMutableParameter(IILjava/lang/StringBuilder;)V
   .locals 1
 
-  const-string v0, " mutated"
+  const-string v0, ", death as light as a feather"
   invoke-virtual {p2, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
   const/4 p2, 0x1
@@ -269,7 +290,6 @@
   return-void
 .end method
 
-# test assume maximum unknown
 .method private static set0thElementOfFirstParameterTo0IfSecondParameterIs0([II)V
   .locals 1
 
@@ -280,14 +300,13 @@
   :eq_0
   aput v0, p0, v0
   move v0, p0
-  # wipe out p0 value to make sure we don't care about register index
+  # Overwrites p0 so the caller must track the array rather than the register.
   new-instance p0, Ljava/lang/StringBuilder;
 
   :end
   return-void
 .end method
 
-# Test case would have p0 == p1
 .method private static set0thElementOfFirstParameterTo0IfThirdParameterIs0([I[II)V
   .locals 1
 

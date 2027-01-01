@@ -1,70 +1,150 @@
 import proguard.gradle.ProGuardTask
+import java.security.MessageDigest
 
 buildscript {
     dependencies {
-        classpath depends.proguard_gradle
+        classpath libs.proguard.gradle
     }
     repositories {
         mavenCentral()
     }
 }
 
+plugins {
+    id 'java-library'
+}
+
+def generatedFrameworkCatalogDir = layout.buildDirectory.dir('generated/resources/frameworkCatalog')
+def selectedFrameworkDir = file('src/main/resources/framework/smali/android-36/smali')
+def selectedFrameworkResourcePath = 'framework/smali/android-36/smali'
+
+tasks.register('generateFrameworkCatalog') {
+    def frameworkDir = selectedFrameworkDir
+    def outputFile = generatedFrameworkCatalogDir.map { it.file('framework_catalog.tsv') }
+    inputs.dir(frameworkDir)
+    outputs.file(outputFile)
+
+    doLast {
+        def destination = outputFile.get().asFile
+        destination.parentFile.mkdirs()
+        destination.withWriter('UTF-8') { writer ->
+            // Catalog schema, Android API, and original DEX version are separate identities.
+            writer.write('V\t2\t36\t39\n')
+            fileTree(frameworkDir).matching { include '**/*.smali' }.files.sort { it.path }.each { source ->
+                def className = null
+                def accessFlags = ''
+                def superclass = ''
+                def interfaces = []
+                def methods = []
+                def currentMethod = null
+                def dynamicMethods = []
+                source.eachLine('UTF-8') { rawLine ->
+                    def line = rawLine.trim()
+                    if (line.startsWith('.class ')) {
+                        def tokens = line.split(/\s+/)
+                        className = tokens[-1]
+                        accessFlags = tokens.length > 2 ? tokens[1..-2].join(',') : ''
+                    } else if (line.startsWith('.super ')) {
+                        superclass = line.substring('.super '.length()).trim()
+                    } else if (line.startsWith('.implements ')) {
+                        interfaces.add(line.substring('.implements '.length()).trim())
+                    } else if (line.startsWith('.method ')) {
+                        currentMethod = line.substring(line.lastIndexOf(' ') + 1)
+                        methods.add(currentMethod)
+                    } else if (line == '.end method') {
+                        currentMethod = null
+                    } else if (currentMethod != null && line.startsWith('invoke-') && (
+                        line.contains('Ljava/lang/Class;->forName') ||
+                            line.contains('Ljava/lang/ClassLoader;->loadClass') ||
+                            line.contains('Ldalvik/system/DexClassLoader;->') ||
+                            line.contains('Ldalvik/system/PathClassLoader;->')
+                    )) {
+                        dynamicMethods.add(currentMethod)
+                    }
+                }
+                if (className == null) {
+                    throw new GradleException("Missing class directive in ${source}")
+                }
+                if (methods.toSet().size() != methods.size()) {
+                    throw new GradleException("Duplicate method descriptor in ${source}")
+                }
+                def relativePath = selectedFrameworkResourcePath + '/' + frameworkDir.toPath().relativize(source.toPath())
+                    .toString().replace(File.separatorChar, '/' as char)
+                def digest = MessageDigest.getInstance('SHA-256').digest(source.bytes).encodeHex().toString()
+                writer.write(['C', className, relativePath, digest, accessFlags, superclass, interfaces.join(',')]
+                    .join('\t') + '\n')
+                methods.sort().each { descriptor ->
+                    writer.write(['M', className, descriptor, dynamicMethods.contains(descriptor) ? '1' : '0']
+                        .join('\t') + '\n')
+                }
+            }
+        }
+    }
+}
+
+sourceSets.main.resources {
+    srcDir(generatedFrameworkCatalogDir)
+    exclude 'framework/smali/**'
+}
+tasks.named('processResources') {
+    dependsOn tasks.named('generateFrameworkCatalog')
+    from(selectedFrameworkDir) {
+        include '**/*.smali'
+        into selectedFrameworkResourcePath
+    }
+}
+
+kotlin {
+    explicitApi()
+}
+
 dependencies {
-    api group: 'org.smali', name: 'dexlib2', version: '2.4.0'
-    api group: 'org.smali', name: 'smali', version: '2.4.0'
-    api group: 'org.smali', name: 'baksmali', version: '2.4.0'
-    implementation group: 'io.github.kostaskougios', name: 'cloning', version: '1.10.3'
-    implementation group: 'commons-beanutils', name: 'commons-beanutils', version: '1.9.4'
-    implementation depends.commons_lang
-    implementation depends.guava
-    implementation depends.trove4j
-    implementation depends.slf4j_api
-    implementation group: 'org.ow2.asm', name: 'asm', version: '8.0.1'
+    api libs.bundles.smali
+    compileOnlyApi libs.jetbrains.annotations
+    implementation libs.commons.lang
+    implementation libs.guava
+    implementation libs.kotlinx.immutable
+    implementation libs.slf4j.api
+    implementation libs.asm
 
-    // Contains Android framework classes that should be reflected instead of virtually executed
-    // E.g. android.util.Base64
-    // Reflection is much faster and more robust than virtual execution
-    implementation files('libs/android-local.jar')
+    testImplementation libs.junit.api
+    testImplementation libs.logback
 
-    testImplementation depends.mockito
-    testImplementation depends.perfidix
-    testImplementation depends.junit_compile
-    testRuntimeOnly depends.junit_engine
-    testRuntimeOnly depends.junit_runner
+    testRuntimeOnly libs.junit.engine
+    testRuntimeOnly libs.junit.launcher
 }
 
-task fatJar(type: Jar) {
+
+tasks.register('fatJar', Jar) {
+    archiveClassifier = 'all'
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     from sourceSets.main.output
-    from { configurations.compile.collect { it.isDirectory() ? it : zipTree(it) } }
+    from { configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) } }
 }
 
-task updateReferenceFramework(type: JavaExec) {
-    description 'Update Android reference framework artifacts. Use -PsmaliPath to specify path in resources/smali/, e.g. -PsmaliPath=android-25'
-    classpath sourceSets.main.runtimeClasspath
-    main = "org.cf.smalivm.dex.FrameworkJarBuilder"
-    def smaliPath = project.hasProperty('smaliPath') ?  project.getProperty('smaliPath') : 'android-25'
-
-    args smaliPath, 'src/main/resources/framework/android-framework.jar'
+tasks.register('printSmaliAssemblerClasspath') {
+    description = 'Prints the runtime classpath that tools/art-runner assembles fixtures with.'
+    doLast {
+        println configurations.runtimeClasspath.asPath
+    }
 }
 
-//configurations {
-//  testArtifacts
-//}
+def proguardOutput = layout.buildDirectory.file('proguard/smalivm.jar')
 
-//artifacts {
-//    archives fatJar
-//}
+tasks.register('runProguard', ProGuardTask) {
+    dependsOn tasks.named('fatJar')
+    def inputJar = tasks.named('fatJar', Jar).flatMap { it.archiveFile }
 
-task proguard(type: ProGuardTask, dependsOn: fatJar) {
-    def outFile = "${fatJar.destinationDirectory.get()}/${fatJar.archiveBaseName.get()}-${fatJar.archiveVersion}-proguard.${fatJar.archiveExtension}"
+    // ProGuard's ZIP writer cannot represent the full framework's entry count.
+    // Optimize JVM code here; the ZIP64 packaging task adds the unchanged Smali.
+    injars inputJar, filter: '!framework/smali/**'
+    outjars proguardOutput
 
-    injars fatJar.archiveFile
-    outjars outFile
-
-    libraryjars "${System.properties['java.home']}/lib/rt.jar"
+    ['java.base', 'java.compiler', 'java.desktop', 'java.logging', 'java.sql', 'java.xml', 'jdk.unsupported'].each { module ->
+        libraryjars "${System.properties['java.home']}/jmods/${module}.jmod", jarfilter: '!**.jar', filter: '!module-info.class'
+    }
 
     dontobfuscate
-    //dontoptimize
     optimizations '!code/allocation/variable'
 
     keepclassmembers 'enum * { public static **[] values(); public static ** valueOf(java.lang.String); }'
@@ -74,4 +154,16 @@ task proguard(type: ProGuardTask, dependsOn: fatJar) {
 
     dontwarn
     verbose
+}
+
+tasks.register('proguard', Jar) {
+    dependsOn tasks.named('runProguard')
+    archiveClassifier = 'proguard'
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    from({ zipTree(proguardOutput.get().asFile) }) {
+        exclude 'META-INF/MANIFEST.MF'
+    }
+    from(sourceSets.main.output) {
+        include 'framework/smali/**'
+    }
 }
